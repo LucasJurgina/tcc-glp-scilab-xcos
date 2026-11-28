@@ -1,0 +1,157 @@
+\chapter{Reprodução dos ensaios numéricos}\label{ap:repro}
+O arquivo \texttt{simulacao/reproduzir.sce} executa os cálculos no Scilab 2026.0.1. Para reproduzi-los, abra o arquivo no editor do Scilab e execute-o integralmente. O programa grava os resultados no mesmo diretório do roteiro. O separador de colunas dos arquivos CSV é a vírgula e o separador decimal é o ponto. As séries são gravadas sem cabeçalho. A ordem dos três ajustes é Ziegler--Nichols, Cohen--Coon e Cohen--Coon multiplicado por 0,075.
+
+Os roteiros, os dados de saída e os diagramas Xcos estão disponíveis no repositório público do trabalho: \url{https://github.com/LucasJurgina/tcc-glp-scilab-xcos}.
+
+\begin{description}
+\item[\texttt{ganhos.csv}] Três linhas, uma por ajuste. As colunas são $K_p$, $K_i$ e $K_d$.
+\item[\texttt{nominal.csv}] Tempo em segundos e três respostas nominais em porcentagem da escala.
+\item[\texttt{batelada.csv}] Tempo em segundos, referência em porcentagem, três inventários em porcentagem da capacidade e três aberturas em porcentagem do curso.
+\item[\texttt{convergencia.csv}] Inventários aos 75 e aos 120 minutos, respectivamente, para passo de 0,5~s. As três colunas correspondem aos três ajustes.
+\item[\texttt{termico.csv}] Tempo em segundos e temperaturas médias em graus Celsius, para efetividades 1,00, 0,75 e 0,50.
+\item[\texttt{parametros.csv}] Instante e ordenada de inflexão, inclinação, atraso aparente, tempo da tangente, massa líquida, capacidade térmica, taxa de capacidade da água, constante de tempo ideal e atraso térmico, em unidades do SI.
+\end{description}
+
+No ensaio nominal, a quarta coluna apresenta um pico de 88,14\% em 17,41~s. Na batelada, as três aberturas são nulas aos 100~min. Os inventários permanecem constantes a partir desse instante.
+
+\section{Sintonia e resposta nominal}
+A primeira parte calcula os ganhos e simula o degrau de referência.
+\begingroup\singlespacing\footnotesize
+\begin{verbatim}
+// TCC de Lucas Jurgina Mendes. Executar este arquivo no Scilab 2026.0.1.
+// As tabelas CSV sao gravadas junto ao script.
+clear;
+pasta = get_absolute_file_path("reproduzir.sce");
+s = poly(0,"s");
+K = 2.210;
+a = 4.505/(2*22.5);
+w = sqrt(1/22.5-a^2);
+ti = atan(w/a)/w;
+yi = K*(1-exp(-a*ti)*(cos(w*ti)+a/w*sin(w*ti)));
+m = K/(22.5*w)*exp(-a*ti)*sin(w*ti);
+L = ti-yi/m; T = K/m; q = L/T;
+p1=1.2*T/(K*L); i1=p1/(2*L); d1=p1*L/2;
+p2=(4/(3*q)+1/4)/K; i2=p2/(L*(32+6*q)/(13+8*q)); d2=p2*4*L/(11+2*q);
+ganhos=[p1,i1,d1;p2,i2,d2;0.075*p2,0.075*i2,0.075*d2];
+tn=0:0.01:100;
+nominal=zeros(length(tn),3);
+for j=1:3
+    g=ganhos(j,:);
+    num=K*(g(3)*s^2+g(1)*s+g(2));
+    den=s*(22.5*s^2+4.505*s+1)+num;
+    nominal(:,j)=85*csim("step",tn,syslin("c",num/den))';
+end
+csvWrite([tn',nominal],pasta+"nominal.csv",",",".","%.10g");
+\end{verbatim}
+\endgroup
+
+\section{Enchimento com abertura limitada}
+A função de batelada integra o inventário com abertura limitada e calcula os resultados com dois passos de tempo.
+\begingroup\singlespacing\footnotesize
+\begin{verbatim}
+// Inventario e abertura em fracoes de suas escalas; derivada do erro.
+// Integracao condicional impede acúmulo que agravaria a saturacao.
+function [t,r,y,u]=batelada(g,dt)
+    t=(0:dt:7200)'; k=0.85/4500;
+    r=min(k*t,0.85*ones(t));
+    y=zeros(t); u=zeros(t); integ=0; anterior=0;
+    for n=1:length(t)
+        e=r(n)-y(n); d=(e-anterior)/dt;
+        livre=g(1)*e+integ+g(3)*d;
+        u(n)=min(1,max(0,livre));
+        if (livre>=0 & livre<=1) | (livre>1 & e<0) | (livre<0 & e>0) then
+            integ=integ+g(2)*e*dt;
+        end
+        if n<length(t) then y(n+1)=y(n)+dt*k*u(n); end
+        anterior=e;
+    end
+endfunction
+for dt=[1,0.5]
+    fy=[];fu=[];
+    for j=1:3
+        [t,r,y,u]=batelada(ganhos(j,:),dt);
+        fy=[fy,y];fu=[fu,u];
+    end
+    if dt==1 then
+        series = [t,100*r,100*fy,100*fu];
+        csvWrite(series,pasta+"batelada.csv",",",".","%.10g");
+    end
+    if dt==0.5 then
+        finais = [100*fy(4500/dt+1,:);100*fy($,:)];
+        csvWrite(finais,pasta+"convergencia.csv",",",".","%.10g");
+    end
+end
+\end{verbatim}
+\endgroup
+
+\section{Balanço térmico e exportação}
+O último trecho gera as curvas de temperatura para as três efetividades de troca e grava os parâmetros usados nos cálculos.
+\begingroup\singlespacing\footnotesize
+\begin{verbatim}
+V=117.270; mg=0.85*V*520; C=37845*490+mg*2500;
+Cw=20*1000/3600*4184; tau=C/Cw;
+alfa=45/(7850*490); atraso=0.0254^2/alfa;
+tt=(0:10:21600)';
+temp=zeros(length(tt),3);
+for j=1:3
+    efet=[1,0.75,0.50]; tauj=tau/efet(j);
+    tempoAtivo=max(tt-atraso,zeros(tt));
+    temp(:,j)=20+20*exp(-tempoAtivo/tauj);
+end
+csvWrite([tt,temp],pasta+"termico.csv",",",".","%.10g");
+csvWrite(ganhos,pasta+"ganhos.csv",",",".","%.12g");
+parametros = [ti,yi,m,L,T,mg,C,Cw,tau,atraso];
+csvWrite(parametros,pasta+"parametros.csv",",",".","%.12g");
+\end{verbatim}
+\endgroup
+
+\chapter{Modelos Xcos e conferência dos parâmetros}\label{ap:xcos}
+Os arquivos da pasta \texttt{simulacao/modelos/} contêm os diagramas editáveis. Cada arquivo SSP é um pacote que contém a descrição do sistema em \texttt{SystemStructure.ssd}. Os três pacotes identificam o Scilab 2027.0.0 como gerador. Para inspecionar os blocos, abra o arquivo \texttt{.ssp} em uma versão do Xcos com suporte a esse formato. Os nomes dos arquivos identificam a configuração dos blocos. Os pacotes conservam o conteúdo original.
+
+\begin{description}
+\item[\texttt{cohen\_coon\_completo.ssp}] Ajuste de Cohen--Coon a 100\%. Os blocos dos três ramos têm ganhos $K_p=2{,}91378$, $K_i=0{,}70463$ e $K_d=1{,}86464$.
+\item[\texttt{cohen\_coon\_reduzido.ssp}] Ajuste a 7,5\% dos ganhos. Os valores são $K_p=0{,}21853$, $K_i=0{,}05285$ e $K_d=0{,}13985$.
+\item[\texttt{resfriamento.ssp}] O degrau de entrada é de $-20\,^\circ$C. O modelo tem atraso de 55~s e constante de tempo de 6367~s. A soma de $40\,^\circ$C à variação calculada fornece a temperatura absoluta.
+\end{description}
+
+Nos dois arquivos de controle, o título salvo dentro do diagrama identifica o percentual do outro ajuste. A identificação adotada acima decorre dos ganhos e das ligações entre os blocos. Ambos os diagramas aplicam um degrau de 85 unidades e utilizam $G_{\mathrm{SSP}}(s)=2{,}210/(20{,}5s^2+4{,}505s+1)$. Para a planta nominal das tabelas do trabalho, a Eq.~\eqref{eq:nom} utiliza o coeficiente $22{,}5$.
+
+\section{Roteiro de conferência dos diagramas}
+O arquivo \texttt{simulacao/conferir\_modelos.sce} reproduz no Scilab as equações dos blocos. No arquivo \texttt{ssp\_pid.csv}, as colunas correspondem ao tempo em segundos, à saída com 100\% dos ganhos e à saída com ganhos reduzidos, respectivamente. Na malha linear dos SSP, calculam-se picos de 126,21\% e 86,05\% da escala nos instantes de 5,08~s e 43,27~s. Esses valores correspondem ao ensaio de degrau. O arquivo \texttt{ssp\_termico.csv} contém o tempo em segundos e a temperatura em graus Celsius.
+
+\begingroup\singlespacing\footnotesize
+\begin{verbatim}
+// Conferencia das expressoes dos tres diagramas Xcos em SSP.
+// Executar no Scilab. As colunas de tempo estao em segundos.
+clear;
+pasta = get_absolute_file_path("conferir_modelos.sce");
+s = poly(0, "s");
+numPlanta = 2.210;
+denPlanta = 20.500*s^2 + 4.505*s + 1;
+ganhosSSP = [2.91378, 0.70463, 1.86464;
+             0.21853, 0.05285, 0.13985];
+tempo = (0:0.01:100)';
+saidas = zeros(length(tempo), 2);
+for j = 1:2
+    g = ganhosSSP(j, :);
+    numMalha = numPlanta * (g(3)*s^2 + g(1)*s + g(2));
+    denMalha = s*denPlanta + numMalha;
+    sistema = syslin("c", numMalha/denMalha);
+    saidas(:, j) = 85 * csim("step", tempo', sistema)';
+end
+csvWrite([tempo, saidas], pasta+"ssp_pid.csv", ",", ".", "%.10g");
+
+// Degrau de -20 graus, atraso de 55 s e condicao inicial de 40 graus.
+tTerm = (0:5:21600)';
+tempoAtivo = max(tTerm - 55, zeros(tTerm));
+temperatura = 20 + 20*exp(-tempoAtivo/6367);
+csvWrite([tTerm, temperatura], pasta+"ssp_termico.csv", ",", ".", "%.10g");
+\end{verbatim}
+\endgroup
+
+\chapter{Declaração de uso de inteligência artificial}
+Conforme o guia da \citeonline{guia}, registra-se o uso do ChatGPT na revisão de redação e referências, na organização da metodologia, na elaboração e conferência do roteiro de simulação, na preparação de gráficos e na revisão da tradução do resumo. O relatório de inspeção e a informação operacional de enchimento foram identificados no texto pelas respectivas origens. A ferramenta não realizou medições na instalação.
+
+\bigskip\noindent Pelotas, \rule{.9cm}{.4pt} de \rule{3.3cm}{.4pt} de \rule{1.4cm}{.4pt}.\par
+\bigskip\noindent\rule{7cm}{.4pt}\par\noindent Lucas Jurgina Mendes
+
